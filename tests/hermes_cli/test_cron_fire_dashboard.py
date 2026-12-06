@@ -19,6 +19,7 @@ from starlette.testclient import TestClient
 from hermes_cli import web_server
 import hermes_cli.config as _cfg_mod
 import hermes_cli.web_server_cron as _web_server_cron
+from tests.chronos_fixtures import ROOT_CHRONOS, enter_stale_profile
 
 
 def _client(auth_required: bool):
@@ -70,6 +71,38 @@ def test_bad_token_401(monkeypatch):
     finally:
         _restore(pa, ph)
         client.close()
+
+
+def test_profile_dashboard_verifies_fires_against_the_root_chronos_keys(monkeypatch, tmp_path):
+    """A dashboard launched as a profile whose config.yaml holds another agent's Chronos keys must
+    check THIS machine's audience, JWKS and issuer, which NAS seeds into the root config only."""
+    enter_stale_profile(tmp_path, monkeypatch)
+    seen = {}
+
+    def recording_verifier(**kw):  # records what it was asked to check, then rejects (None)
+        seen.update(kw)
+
+    monkeypatch.setattr(
+        "plugins.cron_providers.chronos.verify.get_fire_verifier",
+        lambda: recording_verifier,
+    )
+
+    client, pa, ph = _client(auth_required=False)
+    try:
+        resp = client.post("/api/cron/fire",
+                           headers={"Authorization": "Bearer tok"},
+                           json={"job_id": "abc"})
+        assert resp.status_code == 401
+    finally:
+        _restore(pa, ph)
+        client.close()
+
+    assert seen == {
+        "token": "tok",
+        "expected_audience": ROOT_CHRONOS["expected_audience"],
+        "jwks_or_key": ROOT_CHRONOS["nas_jwks_url"],
+        "issuer": ROOT_CHRONOS["portal_url"],
+    }
 
 
 def test_missing_job_id_400(monkeypatch):
@@ -138,6 +171,32 @@ def test_valid_fire_forwards_to_gateway(monkeypatch):
         assert resp.json().get("status") == "accepted"
         assert forwarded == [("default", "j1", "Bearer nas-jwt")]
         assert executed == []  # no local execution — gateway owns cron
+    finally:
+        _restore(pa, ph)
+        client.close()
+
+
+def test_forwarded_fire_names_the_slot_nas_armed(monkeypatch):
+    """The gateway can only refuse a redelivered slot it is told about: the dashboard route hands
+    NAS's ``fire_at`` to the gateway hand-off together with the job id and bearer."""
+    forwarded = []
+
+    async def fake_forward(profile, job_id, authorization, **kwargs):
+        forwarded.append((job_id, kwargs))
+        return 200, {"status": "duplicate", "job_id": job_id}
+
+    monkeypatch.setattr(
+        "plugins.cron_providers.chronos.verify.get_fire_verifier",
+        lambda: (lambda **kw: {"purpose": "cron_fire"}),
+    )
+    monkeypatch.setattr(_web_server_cron, "_find_cron_job_profile", lambda jid: "default")
+    monkeypatch.setattr(_web_server_cron, "_forward_cron_fire_to_gateway", fake_forward)
+    client, pa, ph = _client(auth_required=True)
+    try:
+        resp = client.post("/api/cron/fire", headers={"Authorization": "Bearer nas-jwt"},
+                           json={"job_id": "j1", "fire_at": "2026-12-01T09:00:00+00:00"})
+        assert (resp.status_code, resp.json().get("status")) == (200, "duplicate")
+        assert forwarded == [("j1", {"fire_at": "2026-12-01T09:00:00+00:00"})]
     finally:
         _restore(pa, ph)
         client.close()
